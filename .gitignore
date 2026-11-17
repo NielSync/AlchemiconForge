@@ -1,0 +1,29 @@
+# Gradle
+.gradle/
+build/
+app/build/
+
+# Machine-local files (never commit)
+local.properties
+HANDOFF.md
+AGENTS.md
+
+# Build artifacts
+dist/
+*.apk
+*.idsig
+*.keystore
+
+# IDE
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Kotlin compiler logs
+.kotlin/
