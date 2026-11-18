@@ -40,20 +40,31 @@ object TracerCore {
     private const val MERGE_DIST = 6.0F      // palette merge threshold (max channel diff)
     private const val DENOISE = 3            // median filter size (3 - larger medians erase thin lines)
     private const val SPECKLE_ITERS = 2      // label-map majority-filter passes
-    private const val THIN_WIDTH = 2.0F      // 2*area/perimeter threshold (2px - thin real lines survive)
+    private const val THIN_WIDTH = 3.0F      // candidate width; real strokes are protected by contrast below
     private const val THIN_MAX_AREA_FRAC = 0.25F
     private const val THIN_MAX_ITERS = 4
     private const val STROKE_DIV = 48F       // stroke width = viewportHeight / 48
 
 
+    // --- Thin-region protection (contrast-aware) ---
+    // A thin region is REAL (protected) when it contrasts with its neighbors;
+    // it is an AA blend band (removed) when its color sits midway between the
+    // two regions it separates.
+    private const val LINE_PROTECT_MIN_DIST = 80F      // euclidean RGB to each flank
+    private const val BLEND_RATIO = 0.55F              // midway test vs flank separation
+
     // --- Background suppression tuning ---
     private const val BG_BORDER_MIN_AREA_FRAC = 0.01F  // border seed must own >=1% pixels
-    private const val BG_ABSORB_DIST = 60F             // euclidean RGB distance to absorb a neighbor
+    private const val EDGE_SMOOTH_ABSORB = 30F         // avg cross-boundary delta for smooth (shading) absorption
     private const val BG_SHELL_MIN_AREA_FRAC = 0.22F   // disk/squircle shell: >=22% of canvas
     private const val BG_SHELL_MIN_SPAN = 0.55F        // ...bbox spans >=55% width AND height
     private const val BG_SHELL_MIN_FILL = 0.45F        // ...and fills >=45% of its bbox (disk ~0.785)
     private const val BG_MAX_ROUNDS = 8
     private const val BG_MIN_FG_FRAC = 0.02F           // below this foreground, suppress is reverted
+    private const val BG_FRAME_MIN_COVERAGE = 0.08F    // frame seed must own >=8% of the frame pixels
+
+    // --- Embedded-text cleanup ---
+    private const val SMALL_LOOP_AREA_FRAC = 0.009F    // loops enclosing <0.9% of canvas are dropped
 
     // Per-component cleanup: kills leftover anti-alias rings and full-canvas
     // divider artifacts left around suppressed backgrounds - small area but
@@ -127,7 +138,7 @@ object TracerCore {
         val rng = Random(pixels.contentHashCode().toLong())
         var labels = quantize(rgb, n, rng)
         labels = despeckleLabels(labels, w, h)
-        labels = removeThinRegions(labels, w, h)
+        labels = removeThinRegions(labels, rgb, w, h)
 
         val strokeWidth = max(w, h) / STROKE_DIV
 
@@ -169,17 +180,19 @@ object TracerCore {
         val k = NUM_COLORS
 
         // Labels owning pixels in the outer frame (scaled with the icon)
-        // count as border-touching: this catches anti-alias bands that sit
-        // 1-2px inside the canvas edge around full-bleed shapes.
+        // are border-touching candidates: this catches anti-alias bands that
+        // sit 1-2px inside the canvas edge around full-bleed shapes. The
+        // coverage requirement (share of ALL frame pixels) keeps partial
+        // frame contact - a logo tip merely reaching the edge - unseeded.
         val frame = maxOf(3, w / 64)
 
         val area = IntArray(k)
-        val touchesBorder = BooleanArray(k)
+        val frameTouch = IntArray(k)
+        var frameTotal = 0
         val minX = IntArray(k) { Int.MAX_VALUE }
         val minY = IntArray(k) { Int.MAX_VALUE }
         val maxX = IntArray(k) { Int.MIN_VALUE }
         val maxY = IntArray(k) { Int.MIN_VALUE }
-        val mean = FloatArray(3 * k)
 
         for (y in 0 until h) {
             for (x in 0 until w) {
@@ -191,44 +204,40 @@ object TracerCore {
                 if (y < minY[l]) minY[l] = y
                 if (y > maxY[l]) maxY[l] = y
                 if (x < frame || x >= w - frame || y < frame || y >= h - frame) {
-                    touchesBorder[l] = true
+                    frameTouch[l]++
+                    frameTotal++
                 }
-                mean[3 * l] += rgb[3 * i]
-                mean[3 * l + 1] += rgb[3 * i + 1]
-                mean[3 * l + 2] += rgb[3 * i + 2]
-            }
-        }
-        for (l in 0 until k) {
-            if (area[l] > 0) {
-                mean[3 * l] /= area[l]
-                mean[3 * l + 1] /= area[l]
-                mean[3 * l + 2] /= area[l]
             }
         }
 
         val isBg = BooleanArray(k)
+        val frameSeedMin = maxOf(12, (BG_FRAME_MIN_COVERAGE * frameTotal).toInt())
         for (l in 0 until k) {
-            if (touchesBorder[l] && area[l] >= BG_BORDER_MIN_AREA_FRAC * n) {
+            if (frameTouch[l] > 0 && area[l] >= BG_BORDER_MIN_AREA_FRAC * n && frameTouch[l] >= frameSeedMin) {
                 isBg[l] = true
             }
         }
 
-        // Label adjacency: shared boundary length between label pairs.
+        // Label adjacency: shared boundary length + mean cross-boundary
+        // luminance delta between label pairs (smooth = shading boundary).
         val adjacency = HashMap<Long, LongArray>()
         for (y in 0 until h) {
             for (x in 0 until w) {
                 val i = y * w + x
                 val l = labels[i]
+                val lum = 0.299F * rgb[3 * i] + 0.587F * rgb[3 * i + 1] + 0.114F * rgb[3 * i + 2]
                 if (x + 1 < w) {
                     val r = labels[i + 1]
                     if (r != l) {
-                        bumpAdjacency(adjacency, l, r, 0F)
+                        val rl = 0.299F * rgb[3 * (i + 1)] + 0.587F * rgb[3 * (i + 1) + 1] + 0.114F * rgb[3 * (i + 1) + 2]
+                        bumpAdjacency(adjacency, l, r, abs(lum - rl))
                     }
                 }
                 if (y + 1 < h) {
                     val d = labels[i + w]
                     if (d != l) {
-                        bumpAdjacency(adjacency, l, d, 0F)
+                        val dl = 0.299F * rgb[3 * (i + w)] + 0.587F * rgb[3 * (i + w) + 1] + 0.114F * rgb[3 * (i + w) + 2]
+                        bumpAdjacency(adjacency, l, d, abs(lum - dl))
                     }
                 }
             }
@@ -236,14 +245,21 @@ object TracerCore {
 
         repeat(BG_MAX_ROUNDS) {
             var changed = false
-            for ((key, _) in adjacency) {
+            for ((key, stats) in adjacency) {
                 val a = (key / k).toInt()
                 val b = (key % k).toInt()
+                val avgDelta = (stats[1] / stats[0].coerceAtLeast(1)).toFloat()
 
-                if (!isBg[a] && isBg[b] && shouldAbsorb(a, area, minX, minY, maxX, maxY, n, mean, b, w, h)) {
+                if (!isBg[a] && isBg[b]
+                    && (avgDelta < EDGE_SMOOTH_ABSORB
+                        || isShell(a, area, minX, minY, maxX, maxY, n, w, h))
+                ) {
                     isBg[a] = true
                     changed = true
-                } else if (!isBg[b] && isBg[a] && shouldAbsorb(b, area, minX, minY, maxX, maxY, n, mean, a, w, h)) {
+                } else if (!isBg[b] && isBg[a]
+                    && (avgDelta < EDGE_SMOOTH_ABSORB
+                        || isShell(b, area, minX, minY, maxX, maxY, n, w, h))
+                ) {
                     isBg[b] = true
                     changed = true
                 }
@@ -462,27 +478,18 @@ object TracerCore {
         return unreached >= RING_MIN_HOLE_FRAC * bw * bh
     }
 
-    private fun shouldAbsorb(
+    /**
+     * Large central disk/squircle shell (inscribed circle background on
+     * transparent padding): big area, wide bbox, disk-like fill.
+     */
+    private fun isShell(
         label: Int,
         area: IntArray,
         minX: IntArray, minY: IntArray, maxX: IntArray, maxY: IntArray,
         n: Int,
-        mean: FloatArray,
-        bgNeighbor: Int,
         w: Int,
         h: Int
     ): Boolean {
-        // Similar color to the adjacent background: gradient band, shadow
-        // ring, subtle pattern element.
-        val dr = mean[3 * label] - mean[3 * bgNeighbor]
-        val dg = mean[3 * label + 1] - mean[3 * bgNeighbor + 1]
-        val db = mean[3 * label + 2] - mean[3 * bgNeighbor + 2]
-        if (sqrt(dr * dr + dg * dg + db * db) < BG_ABSORB_DIST) {
-            return true
-        }
-
-        // Large central disk/squircle shell (inscribed circle background on
-        // transparent padding): big area, wide bbox, disk-like fill.
         val bw = maxX[label] - minX[label] + 1
         val bh = maxY[label] - minY[label] + 1
         val spanX = bw / w.toFloat()
@@ -725,7 +732,7 @@ object TracerCore {
                     }
 
                     val own = windowCounts[snapshot[i]]
-                    if (maxCount > own && own < 2) {
+                    if (maxCount > own && own < 3 && maxCount >= 5) {
                         labels[i] = majority
                     }
                 }
@@ -736,11 +743,15 @@ object TracerCore {
     }
 
     /**
-     * Reassigns anti-alias blend bands to their dominant neighbor: a label
-     * whose estimated stroke width (2*area/perimeter) is below [THIN_WIDTH]
-     * is a transition band, not icon design.
+     * Removes anti-alias blend bands while PROTECTING real thin strokes.
+     * A region whose estimated width (2*area/perimeter) is below
+     * [THIN_WIDTH] is only removed when it is a blend band: its color sits
+     * midway between the two regions it separates (the signature of an
+     * anti-alias ramp). Real strokes contrast with their neighbors and are
+     * protected, so thin outlines (shields, star tips, stroke icons)
+     * survive.
      */
-    private fun removeThinRegions(labels: IntArray, w: Int, h: Int): IntArray {
+    private fun removeThinRegions(labels: IntArray, rgb: FloatArray, w: Int, h: Int): IntArray {
         val k = NUM_COLORS
         val n = w * h
         val counts = ByteArray(k * n)
@@ -760,15 +771,33 @@ object TracerCore {
                 }
             }
 
+            // Label means on the current map (used by the contrast tests).
+            val area = IntArray(k)
+            val mean = FloatArray(3 * k)
+            for (i in 0 until n) {
+                val l = labels[i]
+                area[l]++
+                mean[3 * l] += rgb[3 * i]
+                mean[3 * l + 1] += rgb[3 * i + 1]
+                mean[3 * l + 2] += rgb[3 * i + 2]
+            }
+            for (l in 0 until k) {
+                if (area[l] > 0) {
+                    mean[3 * l] /= area[l]
+                    mean[3 * l + 1] /= area[l]
+                    mean[3 * l + 2] /= area[l]
+                }
+            }
+
             var changed = false
             for (c in 0 until k) {
-                var area = 0
+                var cArea = 0
                 for (i in 0 until n) {
                     if (labels[i] == c) {
-                        area++
+                        cArea++
                     }
                 }
-                if (area == 0 || area > THIN_MAX_AREA_FRAC * n) {
+                if (cArea == 0 || cArea > THIN_MAX_AREA_FRAC * n) {
                     continue
                 }
 
@@ -787,7 +816,56 @@ object TracerCore {
                         }
                     }
                 }
-                if (perimeter == 0 || 2F * area / perimeter >= THIN_WIDTH) {
+                if (perimeter == 0 || 2F * cArea / perimeter >= THIN_WIDTH) {
+                    continue
+                }
+
+                // Thin candidate. Find its top-2 neighbor labels by shared
+                // boundary length, then apply the contrast test.
+                val neighborCount = IntArray(k)
+                for (y in 0 until h) {
+                    for (x in 0 until w) {
+                        if (labels[y * w + x] != c) {
+                            continue
+                        }
+                        if (x > 0 && labels[y * w + x - 1] != c) neighborCount[labels[y * w + x - 1]]++
+                        if (x + 1 < w && labels[y * w + x + 1] != c) neighborCount[labels[y * w + x + 1]]++
+                        if (y > 0 && labels[(y - 1) * w + x] != c) neighborCount[labels[(y - 1) * w + x]]++
+                        if (y + 1 < h && labels[(y + 1) * w + x] != c) neighborCount[labels[(y + 1) * w + x]]++
+                    }
+                }
+
+                var n1 = -1
+                var n2 = -1
+                for (l in 0 until k) {
+                    if (l == c || neighborCount[l] == 0) {
+                        continue
+                    }
+                    if (n1 == -1 || neighborCount[l] > neighborCount[n1]) {
+                        n2 = n1
+                        n1 = l
+                    } else if (n2 == -1 || neighborCount[l] > neighborCount[n2]) {
+                        n2 = l
+                    }
+                }
+
+                var protect = false
+                if (n1 >= 0) {
+                    val dc1 = colorDist(mean[3 * c], mean[3 * c + 1], mean[3 * c + 2], mean[3 * n1], mean[3 * n1 + 1], mean[3 * n1 + 2])
+                    if (n2 < 0 || n1 == n2) {
+                        // Inside a uniform region: a real stroke contrasts.
+                        protect = dc1 >= LINE_PROTECT_MIN_DIST
+                    } else {
+                        val dc2 = colorDist(mean[3 * c], mean[3 * c + 1], mean[3 * c + 2], mean[3 * n2], mean[3 * n2 + 1], mean[3 * n2 + 2])
+                        val d12 = colorDist(mean[3 * n1], mean[3 * n1 + 1], mean[3 * n1 + 2], mean[3 * n2], mean[3 * n2 + 1], mean[3 * n2 + 2])
+                        // Midway between two flanks = blend band (removed);
+                        // strongly contrasting on both sides = real stroke.
+                        val isBlend = dc1 < BLEND_RATIO * d12 + 10F && dc2 < BLEND_RATIO * d12 + 10F
+                        protect = !isBlend && dc1 >= LINE_PROTECT_MIN_DIST && dc2 >= LINE_PROTECT_MIN_DIST
+                    }
+                }
+
+                if (protect) {
                     continue
                 }
 
@@ -823,22 +901,58 @@ object TracerCore {
         return labels
     }
 
-    /**
-     * Closed crack-boundary loops of each foreground label region (label -1
-     * = background, skipped). Turning screen-CCW first at ambiguous
-     * (checkerboard) vertices consumes every edge exactly once and yields
-     * closed region/hole loops.
-     */
+    private fun colorDist(
+        ar: Float, ag: Float, ab: Float,
+        br: Float, bg: Float, bb: Float
+    ): Float {
+        val dr = ar - br
+        val dg = ag - bg
+        val db = ab - bb
+        return sqrt(dr * dr + dg * dg + db * db)
+    }
+
     private fun traceLayers(labels: IntArray, rgb: FloatArray, w: Int, h: Int): List<List<Pair<Float, Float>>> {
+        val n = w * h
         val loops = mutableListOf<List<Int>>()
 
         for (c in 0 until NUM_COLORS) {
             loops.addAll(layerLoops(labels, w, h, c))
         }
 
-        val kept = loops.filter { it.size >= PATH_OMIT }
-        val simplified = kept.map { simplifyClosed(it) }
-        return simplified.map { roundCoords(it) }.filter { it.size >= 3 }
+        val simplified = loops.filter { it.size >= PATH_OMIT }
+            .map { roundCoords(simplifyClosed(it)) }
+
+        // Drop tiny enclosed loops (embedded tiny text and specks); tiny text
+        // INSIDE a symbol adds clutter the user does not want, while real
+        // details and wordmark letters are well above this size. The largest
+        // loop is always kept.
+        val final = mutableListOf<List<Pair<Float, Float>>>()
+        var maxArea = 0F
+        val areas = FloatArray(simplified.size)
+        for ((ri, loop) in simplified.withIndex()) {
+            areas[ri] = shoelaceArea(loop)
+            if (areas[ri] > maxArea) {
+                maxArea = areas[ri]
+            }
+        }
+        for ((ri, loop) in simplified.withIndex()) {
+            if (simplified.size > 1 && areas[ri] < SMALL_LOOP_AREA_FRAC * n && areas[ri] < maxArea) {
+                continue
+            }
+            final.add(loop)
+        }
+        return final
+    }
+
+    /** Absolute enclosed area of a closed loop (shoelace formula). */
+    private fun shoelaceArea(loop: List<Pair<Float, Float>>): Float {
+        var sum = 0F
+        for (i in loop.indices) {
+            val (x1, y1) = loop[i]
+            val (x2, y2) = loop[(i + 1) % loop.size]
+            sum += x1 * y2 - x2 * y1
+        }
+        return abs(sum) / 2F
     }
 
     // Vertices are packed as (x shl 16) or y; numeric order = x-first, y-second.
