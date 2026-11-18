@@ -2,6 +2,7 @@ package com.nielsync.forge.listing
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.content.pm.PackageManager.ResolveInfoFlags
@@ -10,20 +11,27 @@ import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Process
 import android.os.UserManager
+import android.util.DisplayMetrics
 import androidx.core.graphics.drawable.toBitmap
 import com.nielsync.forge.util.ForgeLog
 
 /**
  * Lists every launchable app and extracts its icon in one pass.
  *
+ * Icons are loaded at HIGH DENSITY (XXXHIGH, 640dpi) via
+ * [LauncherActivityInfo.getBadgedIcon] so the tracer sees 4-6px strokes
+ * instead of 1px ones - at launcher-default density (~192px) thin outlines
+ * disintegrate before k-means even runs (the round-3 on-device failures).
+ * The grid keeps a small preview copy; [loadHighResIcon] re-loads the
+ * high-density bitmap at generation time.
+ *
  * Ported from the hardened Alembicons fork listing (proven on MIUI/HyperOS 15
  * and OneUI): guarded userProfiles, per-profile getActivityList try/catch,
- * per-app loadLabel/loadIcon try/catch, PackageManager fallback. One broken
- * app or inaccessible profile is skipped and logged - it can never leave the
- * pipeline silently empty.
+ * per-app loadLabel/loadIcon try/catch, PackageManager fallback.
  */
 class AppLister(private val ctx: Context) {
     private val pm = ctx.packageManager
+    private val launcherInfoByActivity = HashMap<String, LauncherActivityInfo>()
 
     fun list(): List<ForgeApp> {
         val userManager = ctx.getSystemService(Context.USER_SERVICE) as UserManager
@@ -31,6 +39,7 @@ class AppLister(private val ctx: Context) {
 
         val apps = mutableListOf<ForgeApp>()
         val seen = HashSet<Pair<String, String>>()
+        launcherInfoByActivity.clear()
 
         val profiles = try {
             userManager.userProfiles
@@ -60,20 +69,21 @@ class AppLister(private val ctx: Context) {
             ForgeLog.debug("User $user: ${usrApps.size} launchable activities")
 
             for (entry in usrApps) {
+                val key = entry.componentName.packageName to entry.componentName.className
                 val app = try {
                     loadApp(
                         appName = entry.applicationInfo.loadLabel(pm).toString(),
                         packageName = entry.componentName.packageName,
                         activityName = entry.componentName.className,
-                        icon = entry.applicationInfo.loadIcon(pm)
+                        icon = entry.getBadgedIcon(HIGH_DENSITY)
                     )
                 } catch (e: Exception) {
                     ForgeLog.error("Failed to load ${entry.componentName}, skipping entry", e)
                     null
                 } ?: continue
 
-                val key = app.packageName to app.activityName
                 if (seen.add(key)) {
+                    launcherInfoByActivity[key.first + "/" + key.second] = entry
                     apps.add(app)
                 }
             }
@@ -86,6 +96,37 @@ class AppLister(private val ctx: Context) {
 
         ForgeLog.debug("Installed apps listed: ${apps.size} (icons extracted)")
         return apps.sortedBy { it.appName.lowercase() }
+    }
+
+    /**
+     * Re-loads the high-density icon for one app (used at generation time so
+     * the tracer always works on the best available resolution).
+     */
+    fun loadHighResIcon(app: ForgeApp): Bitmap? {
+        launcherInfoByActivity[app.packageName + "/" + app.activityName]?.let { entry ->
+            return try {
+                drawableToBitmap(entry.getBadgedIcon(HIGH_DENSITY), MAX_TRACE_PX)
+            } catch (e: Exception) {
+                ForgeLog.error("High-density icon reload failed for ${app.packageName}", e)
+                null
+            }
+        }
+
+        // PM fallback (apps listed through the fallback path).
+        return try {
+            val appInfo = pm.getApplicationInfo(app.packageName, 0)
+            val res = pm.getResourcesForApplication(appInfo)
+            val drawable = if (appInfo.icon != 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                res.getDrawableForDensity(appInfo.icon, DisplayMetrics.DENSITY_XXXHIGH, null)
+                    ?: appInfo.loadIcon(pm)
+            } else {
+                appInfo.loadIcon(pm)
+            }
+            drawableToBitmap(drawable, MAX_TRACE_PX)
+        } catch (e: Exception) {
+            ForgeLog.error("PM high-density icon reload failed for ${app.packageName}", e)
+            null
+        }
     }
 
     private fun listFromPackageManager(): List<ForgeApp> {
@@ -129,29 +170,26 @@ class AppLister(private val ctx: Context) {
     }
 
     private fun loadApp(appName: String, packageName: String, activityName: String, icon: Drawable): ForgeApp {
-        val bitmap = icon.toBitmap(maxDim = MAX_ICON_PX)
-        return ForgeApp(appName, packageName, activityName, bitmap)
+        // Grid preview stays small; tracing re-loads the high-density icon.
+        val preview = drawableToBitmap(icon, PREVIEW_PX)
+        return ForgeApp(appName, packageName, activityName, preview)
     }
 
-    private fun Drawable.toBitmap(maxDim: Int): Bitmap {
-        val w = if (intrinsicWidth > 0) intrinsicWidth else maxDim
-        val h = if (intrinsicHeight > 0) intrinsicHeight else maxDim
-        // Only shrink oversized icons - never upscale (keeps tracing on the
-        // icon's native resolution, matching the validated on-device behavior).
+    private fun drawableToBitmap(drawable: Drawable, maxDim: Int): Bitmap {
+        val w = if (drawable.intrinsicWidth > 0) drawable.intrinsicWidth else maxDim
+        val h = if (drawable.intrinsicHeight > 0) drawable.intrinsicHeight else maxDim
+        // Only shrink oversized icons - never upscale.
         val scale = minOf(1F, maxDim / maxOf(w, h).toFloat())
         val targetW = (w * scale).toInt().coerceAtLeast(1)
         val targetH = (h * scale).toInt().coerceAtLeast(1)
 
-        val base = if (w > 0 && h > 0) {
-            toBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-        } else {
-            toBitmap(maxDim, maxDim, Bitmap.Config.ARGB_8888)
-        }
-        return base
+        return drawable.toBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
     }
 
     companion object {
-        const val MAX_ICON_PX = 256
+        const val PREVIEW_PX = 128
+        const val MAX_TRACE_PX = 512
+        private val HIGH_DENSITY = DisplayMetrics.DENSITY_XXXHIGH
 
         private fun is33OrMore(): Boolean {
             return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU

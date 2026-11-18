@@ -14,22 +14,40 @@ import com.nielsync.forge.util.ForgeLog
 object AlchemiconTracer {
     /**
      * Traces the bitmap into closed stroked loops, or returns null when
-     * nothing could be traced (caller skips the app and logs it).
+     * nothing could be traced (caller skips the app and logs it). Inputs
+     * smaller than [MIN_TRACE_PX] are upscaled first: 1px strokes in a
+     * legacy 96-144px icon become 2-3px after scaling and survive the
+     * median/despeckle/thin passes that would otherwise erase them.
      */
     fun trace(bitmap: Bitmap): TracedResult? {
-        val pixels = IntArray(bitmap.width * bitmap.height)
-        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        var src = bitmap
+        val maxDim = maxOf(src.width, src.height)
+        if (maxDim < MIN_TRACE_PX) {
+            val scale = MIN_TRACE_PX / maxDim.toFloat()
+            src = Bitmap.createScaledBitmap(
+                src,
+                (src.width * scale).toInt().coerceAtLeast(1),
+                (src.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+        }
 
-        val traced = TracerCore.tracePixels(pixels, bitmap.width, bitmap.height)
+        val pixels = IntArray(src.width * src.height)
+        src.getPixels(pixels, 0, src.width, 0, 0, src.width, src.height)
+
+        val traced = TracerCore.tracePixels(pixels, src.width, src.height)
             ?: return null
 
         ForgeLog.debug(
-            "Alchemicon trace ${bitmap.width}x${bitmap.height}: ${traced.loops.size} paths" +
+            "Alchemicon trace ${bitmap.width}x${bitmap.height} -> ${src.width}x${src.height}: " +
+                "${traced.loops.size} paths" +
                 (if (traced.backgroundSuppressed) " (bg suppressed)" else "")
         )
 
         return TracedResult(traced.loops, traced.width, traced.height, traced.strokeWidth)
     }
+
+    private const val MIN_TRACE_PX = 256
 }
 
 /**

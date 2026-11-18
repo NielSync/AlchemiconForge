@@ -44,12 +44,14 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(ForgeState())
     val state = _state.asStateFlow()
 
+    private val lister = AppLister(application)
+
     fun listApps() {
         viewModelScope.launch {
             _state.update { it.copy(phase = Phase.LISTING, phaseDetail = "Listing installed apps...") }
             try {
                 val apps = withContext(Dispatchers.IO) {
-                    AppLister(getApplication()).list()
+                    lister.list()
                 }
                 val restored = withContext(Dispatchers.IO) { restore(apps) }
                 if (restored.isNotEmpty()) {
@@ -114,11 +116,21 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 val results = selected.map { index ->
                     val app = current.apps[index]
                     viewModelScope.launch(traceDispatcher) {
+                        // Trace from the HIGH-DENSITY icon (grid holds only a
+                        // small preview) - 4-6px strokes instead of 1px ones.
+                        val hiRes = withContext(Dispatchers.IO) {
+                            lister.loadHighResIcon(app)
+                        } ?: app.icon
+
                         val icon = try {
-                            AlchemiconTracer.trace(app.icon)?.let { GeneratedIcon(traced = it) }
+                            AlchemiconTracer.trace(hiRes)?.let { GeneratedIcon(traced = it) }
                         } catch (e: Exception) {
                             ForgeLog.error("Generation failed for ${app.packageName}, skipping", e)
                             null
+                        } finally {
+                            if (hiRes !== app.icon) {
+                                hiRes.recycle()
+                            }
                         }
 
                         // Snapshot must be taken UNDER the same lock that
