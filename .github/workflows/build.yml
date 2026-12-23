@@ -1,35 +1,397 @@
-name: build
+name: build-release
 
+# Build, sign, verify, and publish a direct-download APK on every main push
+# or manual dispatch. Workflow-only change; no app source is modified.
 on:
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
+    branches: [main]
   workflow_dispatch:
+
+# Publishing the rolling `latest` prerelease and replacing its asset needs
+# write access to repository contents.
+permissions:
+  contents: write
+
+# `latest` is one shared release: serialize every run that can move it so
+# concurrent builds cannot race on its tag, notes, or APK asset.
+concurrency:
+  group: build-release-latest
+  cancel-in-progress: false
 
 jobs:
   build:
+    name: Build and publish release APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      # Pinned action majors (all Node 24 runtimes, verified from each
+      # action.yml): actions/checkout@v5, actions/setup-java@v5, and
+      # gradle/actions/setup-gradle@v5. Bump these majors deliberately;
+      # do not float back to Node 20-era tags.
+      - name: Check out repository
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Build release APK (arm64)
-        uses: gradle/actions/setup-gradle@v4
+      # This repository has no Gradle wrapper, so keep the proven
+      # setup-gradle + explicit gradle invocation from the original workflow.
+      - name: Set up Gradle 8.14.3
+        uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.14.3'
 
-      - name: Assemble release
+      - name: Resolve version and signing mode
+        id: version
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+        run: |
+          set -eu
+          VERSION="$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ -z "$VERSION" ] || ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9A-Za-z][0-9A-Za-z._-]*$'; then
+            echo "::error::Could not resolve a safe versionName from app/build.gradle.kts."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved app version: $VERSION (commit ${GITHUB_SHA})"
+
+          # All-or-nothing release signing. Count non-empty secrets only and
+          # never print their values: a partial set must fail, not half-sign.
+          SET_COUNT=0
+          MISSING=""
+          for NAME in RELEASE_KEYSTORE_B64 RELEASE_KEY_ALIAS RELEASE_KEY_PASSWORD RELEASE_STORE_PASSWORD; do
+            eval "VAL=\${$NAME:-}"
+            if [ -n "$VAL" ]; then
+              SET_COUNT=$((SET_COUNT + 1))
+            else
+              MISSING="$MISSING $NAME"
+            fi
+          done
+
+          if [ "$SET_COUNT" -eq 4 ]; then
+            echo "signing_mode=release" >> "$GITHUB_OUTPUT"
+            echo "All four RELEASE_* secrets are set; the APK will be release-signed."
+          elif [ "$SET_COUNT" -eq 0 ]; then
+            echo "signing_mode=debug" >> "$GITHUB_OUTPUT"
+            echo "::warning::No RELEASE_* signing secrets are set; falling back to a freshly generated debug key. Set all four RELEASE_* secrets to ship a release-signed APK."
+          else
+            echo "::error::Partial release signing configuration: ${SET_COUNT}/4 RELEASE_* secrets set; missing:${MISSING}. Set all four (RELEASE_KEYSTORE_B64, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD, RELEASE_STORE_PASSWORD) or none. Refusing to half-sign."
+            exit 1
+          fi
+
+      # Runner SDK only: deliberately NO android-actions/setup-android.
+      # That action's unconfigured default fails with
+      # "Failed to find package 'tools'". Use the runner's existing
+      # $ANDROID_HOME/build-tools/*; if none is usable, install only
+      # explicit current packages through sdkmanager.
+      - name: Resolve Android build-tools from runner SDK
+        run: |
+          set -eu
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "::error::ANDROID_HOME is not set on this runner."
+            exit 1
+          fi
+
+          resolve_bt() {
+            ls -d "$ANDROID_HOME/build-tools"/* 2>/dev/null | sort -V | tail -n 1 || true
+          }
+
+          BT_DIR="$(resolve_bt)"
+          if [ -z "$BT_DIR" ] || [ ! -x "$BT_DIR/zipalign" ] || [ ! -x "$BT_DIR/apksigner" ]; then
+            echo "No usable build-tools under \$ANDROID_HOME/build-tools; installing explicit current packages via sdkmanager..."
+            SDKMANAGER=""
+            if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+              SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            elif command -v sdkmanager >/dev/null 2>&1; then
+              SDKMANAGER="$(command -v sdkmanager)"
+            fi
+            if [ -z "$SDKMANAGER" ]; then
+              echo "::error::No usable build-tools and no sdkmanager available."
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+            BT_DIR="$(resolve_bt)"
+          fi
+          if [ -z "$BT_DIR" ] || [ ! -x "$BT_DIR/zipalign" ] || [ ! -x "$BT_DIR/apksigner" ]; then
+            echo "::error::Could not resolve zipalign and apksigner under $ANDROID_HOME/build-tools."
+            exit 1
+          fi
+
+          echo "BUILD_TOOLS_DIR=$BT_DIR" >> "$GITHUB_ENV"
+          echo "Using Android build-tools: $BT_DIR"
+          "$BT_DIR/apksigner" version
+          "$BT_DIR/zipalign" -h 2>&1 | head -n 2 || true
+
+      - name: Assemble release APK
         run: gradle :app:assembleRelease --no-daemon --console=plain
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-release
-          path: app/build/outputs/apk/release/*.apk
+      # Fallback only: a clean runner may not have ~/.android/debug.keystore
+      # after assembleRelease, so generate it on demand when (and only when)
+      # no release secrets are configured. Release mode never runs this step.
+      - name: Prepare fallback debug keystore
+        if: steps.version.outputs.signing_mode == 'debug'
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$HOME/.android"
+          chmod 700 "$HOME/.android"
+          KS="$HOME/.android/debug.keystore"
+          if [ ! -s "$KS" ]; then
+            rm -f "$KS"
+            keytool -genkeypair \
+              -keystore "$KS" \
+              -alias androiddebugkey \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass android \
+              -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US"
+            chmod 600 "$KS"
+            echo "Generated a fallback debug keystore at $KS."
+          else
+            echo "Using existing fallback debug keystore at $KS."
+          fi
+          if [ ! -s "$KS" ]; then
+            echo "::error::Fallback debug keystore is missing or empty at $KS."
+            exit 1
+          fi
+
+      # Order is load-bearing: zipalign -> apksigner sign -> apksigner verify.
+      # The decoded release keystore exists only in RUNNER_TEMP, is removed
+      # immediately after signing (with an EXIT trap as a failure backstop),
+      # and secret values are never echoed.
+      - name: Align, sign, verify, and stage APK
+        id: stage
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGNING_MODE: ${{ steps.version.outputs.signing_mode }}
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+        run: |
+          set -eu
+          UNSIGNED="app/build/outputs/apk/release/AlchemiconForge-v${VERSION}.apk"
+          if [ ! -s "$UNSIGNED" ]; then
+            echo "::error::Expected release APK is missing or empty: $UNSIGNED"
+            ls -la app/build/outputs/apk/release 2>/dev/null || true
+            exit 1
+          fi
+
+          BT_DIR="${BUILD_TOOLS_DIR:?BUILD_TOOLS_DIR was not resolved}"
+          for TOOL in zipalign apksigner; do
+            if [ ! -x "$BT_DIR/$TOOL" ]; then
+              echo "::error::Required Android build-tool is missing or not executable: $BT_DIR/$TOOL"
+              exit 1
+            fi
+          done
+
+          ALIGNED="$RUNNER_TEMP/aligned.apk"
+          SIGNED="$RUNNER_TEMP/signed.apk"
+          rm -f "$ALIGNED" "$SIGNED"
+          FINAL_NAME="Empty-Folder-Eraser-${VERSION}.apk"
+          mkdir -p dist
+
+          "$BT_DIR/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
+          if [ ! -s "$ALIGNED" ]; then
+            echo "::error::Aligned APK is missing or empty after zipalign."
+            exit 1
+          fi
+
+          KS=""
+          ALIAS=""
+          KS_PASS=""
+          KEY_PASS=""
+          if [ "$SIGNING_MODE" = "release" ]; then
+            KS="$RUNNER_TEMP/release.keystore"
+            rm -f "$KS"
+            trap 'rm -f "$KS"' EXIT
+            umask 077
+            printf '%s' "$RELEASE_KEYSTORE_B64" | base64 -d > "$KS"
+            chmod 600 "$KS"
+            if [ ! -s "$KS" ]; then
+              echo "::error::Decoded release keystore is missing or empty."
+              exit 1
+            fi
+            ALIAS="$RELEASE_KEY_ALIAS"
+            KS_PASS="$RELEASE_STORE_PASSWORD"
+            KEY_PASS="$RELEASE_KEY_PASSWORD"
+          elif [ "$SIGNING_MODE" = "debug" ]; then
+            KS="$HOME/.android/debug.keystore"
+            if [ ! -s "$KS" ]; then
+              echo "::error::Fallback debug keystore is missing or empty at $KS."
+              exit 1
+            fi
+            ALIAS="androiddebugkey"
+            KS_PASS="android"
+            KEY_PASS="android"
+            echo "::warning::Signing with the fallback DEBUG key; this APK is not production-signed and cannot update over a differently-signed install."
+          else
+            echo "::error::Unknown signing mode: $SIGNING_MODE"
+            exit 1
+          fi
+          export KS_PASS KEY_PASS
+
+          "$BT_DIR/apksigner" sign \
+            --ks "$KS" \
+            --ks-key-alias "$ALIAS" \
+            --ks-pass env:KS_PASS \
+            --key-pass env:KEY_PASS \
+            --out "$SIGNED" "$ALIGNED"
+
+          # Release keystore is no longer needed once signing succeeds.
+          if [ "$SIGNING_MODE" = "release" ]; then
+            rm -f "$KS"
+            trap - EXIT
+          fi
+          unset KS_PASS KEY_PASS
+
+          if [ ! -s "$SIGNED" ]; then
+            echo "::error::Signed APK is missing or empty after apksigner sign."
+            exit 1
+          fi
+
+          VERIFY_LOG="$RUNNER_TEMP/apksigner-verify.log"
+          if ! "$BT_DIR/apksigner" verify --verbose --print-certs "$SIGNED" >"$VERIFY_LOG" 2>&1; then
+            echo "::error::apksigner verify failed; refusing to publish an unverified APK."
+            cat "$VERIFY_LOG"
+            exit 1
+          fi
+          cat "$VERIFY_LOG"
+          if ! grep -q '^Verifies' "$VERIFY_LOG"; then
+            echo "::error::apksigner verify did not report 'Verifies'; refusing to publish."
+            exit 1
+          fi
+          FINGERPRINT="$(grep -i -E 'SHA-256 digest:' "$VERIFY_LOG" | head -n 1 | sed -E 's/.*digest:[[:space:]]*//' | tr -d '\r' || true)"
+          if [ -z "$FINGERPRINT" ]; then
+            echo "::error::apksigner verify passed but no signer SHA-256 fingerprint could be parsed."
+            exit 1
+          fi
+
+          cp "$SIGNED" "dist/$FINAL_NAME"
+          if [ ! -s "dist/$FINAL_NAME" ]; then
+            echo "::error::Staged APK is missing or empty: dist/$FINAL_NAME"
+            exit 1
+          fi
+          SHA256="$(sha256sum "dist/$FINAL_NAME" | awk '{print $1}')"
+          SIZE="$(stat -c %s "dist/$FINAL_NAME")"
+          echo "asset=dist/$FINAL_NAME" >> "$GITHUB_OUTPUT"
+          echo "asset_name=$FINAL_NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$FINGERPRINT" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "Staged dist/$FINAL_NAME ($SIZE bytes, SHA-256 $SHA256)"
+
+      - name: Add APK details to job summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGNING_MODE: ${{ steps.version.outputs.signing_mode }}
+          ASSET_NAME: ${{ steps.stage.outputs.asset_name }}
+          SHA256: ${{ steps.stage.outputs.sha256 }}
+          FINGERPRINT: ${{ steps.stage.outputs.fingerprint }}
+          SIZE: ${{ steps.stage.outputs.size }}
+        run: |
+          set -eu
+          {
+            echo "## Release APK"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`$VERSION\` |"
+            echo "| Commit | \`$GITHUB_SHA\` |"
+            echo "| Asset | \`$ASSET_NAME\` |"
+            echo "| Size | $SIZE bytes |"
+            echo "| SHA-256 | \`$SHA256\` |"
+            echo "| Signer certificate SHA-256 | \`$FINGERPRINT\` |"
+            if [ "$SIGNING_MODE" = "release" ]; then
+              echo "| Signing | Release keystore (all four RELEASE_* secrets set) |"
+            else
+              echo "| Signing | ⚠️ Debug-key fallback (no RELEASE_* secrets set) |"
+            fi
+            echo ""
+            echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/latest"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Rolling prerelease `latest`: retarget both the release and its actual
+      # git tag to this run's commit, refresh title/notes, and replace the APK
+      # using gh release upload --clobber. Direct APK asset only; no ZIP and
+      # no actions/upload-artifact step.
+      - name: Publish rolling prerelease latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SIGNING_MODE: ${{ steps.version.outputs.signing_mode }}
+          ASSET: ${{ steps.stage.outputs.asset }}
+          ASSET_NAME: ${{ steps.stage.outputs.asset_name }}
+          SHA256: ${{ steps.stage.outputs.sha256 }}
+          FINGERPRINT: ${{ steps.stage.outputs.fingerprint }}
+          SIZE: ${{ steps.stage.outputs.size }}
+        run: |
+          set -eu
+          TITLE="Latest build (v$VERSION)"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "Rolling prerelease built from the newest \`main\` run."
+            echo ""
+            echo "- **Version:** $VERSION"
+            echo "- **Commit:** \`$GITHUB_SHA\`"
+            echo "- **Asset:** \`$ASSET_NAME\` ($SIZE bytes, direct download)"
+            echo "- **SHA-256:** \`$SHA256\`"
+            echo "- **Signer certificate SHA-256:** \`$FINGERPRINT\`"
+            echo "- **Workflow run:** https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            if [ "$SIGNING_MODE" = "release" ]; then
+              echo "- **Signing:** release keystore"
+            else
+              echo "- **Signing:** ⚠️ debug-key fallback — set all four \`RELEASE_*\` secrets for a production-signed APK."
+            fi
+          } > "$NOTES_FILE"
+
+          if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Updating rolling prerelease 'latest' and retargeting it to $GITHUB_SHA..."
+            gh release edit latest --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" \
+              --target "$GITHUB_SHA" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease
+
+            # gh release edit updates target_commitish, but GitHub does not
+            # move an existing tag when its release is edited. Move the actual
+            # lightweight `latest` tag too so the release archive, tag, and
+            # target_commitish all match this run's commit.
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/latest" >/dev/null 2>&1; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" \
+                -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            else
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/tags/latest" -f sha="$GITHUB_SHA" >/dev/null
+            fi
+
+            gh release upload latest "$ASSET" --repo "$GITHUB_REPOSITORY" --clobber
+
+            # Keep exactly one APK on the rolling release when versionName
+            # changes; --clobber alone only replaces an identically named asset.
+            STALE="$(gh release view latest --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -vxF "$ASSET_NAME" || true)"
+            if [ -n "$STALE" ]; then
+              printf '%s\n' "$STALE" | while IFS= read -r OLD_ASSET; do
+                [ -n "$OLD_ASSET" ] || continue
+                echo "Removing stale asset from latest: $OLD_ASSET"
+                gh release delete-asset latest "$OLD_ASSET" --repo "$GITHUB_REPOSITORY" --yes
+              done
+            fi
+          else
+            echo "Creating rolling prerelease 'latest' at $GITHUB_SHA..."
+            gh release create latest "$ASSET" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease
+          fi
+
+          echo "Published https://github.com/$GITHUB_REPOSITORY/releases/download/latest/$ASSET_NAME"
